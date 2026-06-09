@@ -1,0 +1,10 @@
+[package]
+name = "kv-hackathon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.1", features = ["derive"] }
+plotters = "0.3.7"
+polars = "0.54.4"
+tch = "0.24.0"
