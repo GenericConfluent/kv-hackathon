@@ -1,2 +1,10 @@
 /target
 /libtorch
+/plots
+/weights*.safetensors
+/weights*.spec.json
+/demo/.venv
+/demo/media
+/demo/comps.geojson
+*.parquet
+
