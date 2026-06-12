@@ -268,6 +268,30 @@ pub struct Tensors {
     pub log_value: Tensor,
 }
 
+impl Tensors {
+    /// Gather the rows in `idx` into a new (smaller) `Tensors` batch.
+    pub fn select(&self, idx: &Tensor) -> Tensors {
+        Tensors {
+            cont: self.cont.index_select(0, idx),
+            fourier: self.fourier.index_select(0, idx),
+            zoning: self.zoning.index_select(0, idx),
+            nbhd: self.nbhd.index_select(0, idx),
+            h3: self.h3.index_select(0, idx),
+            log_value: self.log_value.index_select(0, idx),
+        }
+    }
+}
+
+/// Shared opening of every scoring subcommand: device, fitted spec (sibling
+/// `.spec.json` of `weights`), raw rows from `input`, and the built tensors.
+pub fn load_ctx(weights: &Path, input: &Path) -> Result<(Device, FeatureSpec, RawData, Tensors)> {
+    let device = Device::cuda_if_available();
+    let spec = FeatureSpec::load(&weights.with_extension("spec.json"))?;
+    let raw = RawData::from_parquet(input)?;
+    let t = build_tensors(&raw, &spec, device);
+    Ok((device, spec, raw, t))
+}
+
 /// Apply `spec` to `raw`, producing tensors on `device`.
 pub fn build_tensors(raw: &RawData, spec: &FeatureSpec, device: Device) -> Tensors {
     let n = raw.n;

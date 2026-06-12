@@ -27,12 +27,12 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use kiddo::{KdTree, SquaredEuclidean};
-use tch::{Device, Kind, Tensor};
+use tch::Device;
 
-use crate::features::{self, FeatureSpec, RawData, Tensors};
+use crate::features::{self, Tensors};
 use crate::model::Tower;
+use crate::util::{self, Rng};
 
-const EARTH_R_M: f64 = 6_371_000.0;
 /// Cap on candidates used for the per-query Spearman (keeps the sort cheap).
 const SPEARMAN_CAP: usize = 256;
 
@@ -45,47 +45,11 @@ pub struct Args {
     pub seed: u64,
 }
 
-/// Minimal xorshift64 RNG (local copy; train's is private).
-struct Rng(u64);
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
-}
-
 /// φ for every row, batched on the GPU, returned flat as `[n * dim]` + `dim`.
 fn embed_all(model: &Tower, t: &Tensors, n: usize, device: Device) -> (Vec<f32>, usize) {
-    let bs = 16384i64;
-    let mut out: Vec<f32> = Vec::with_capacity(n * 64);
-    let mut dim = 0usize;
-    tch::no_grad(|| {
-        let mut start = 0i64;
-        while start < n as i64 {
-            let end = (start + bs).min(n as i64);
-            let idx = Tensor::arange_start(start, end, (Kind::Int64, device));
-            let phi = model.phi(
-                &t.cont.index_select(0, &idx),
-                &t.fourier.index_select(0, &idx),
-                &t.zoning.index_select(0, &idx),
-                &t.nbhd.index_select(0, &idx),
-                &t.h3.index_select(0, &idx),
-                false,
-            );
-            dim = phi.size()[1] as usize;
-            let host: Vec<f32> = Vec::try_from(phi.reshape([-1]).to_device(Device::Cpu)).unwrap();
-            out.extend(host);
-            start = end;
-        }
-    });
-    (out, dim)
+    let phi = crate::infer::map_rows(t, n, device, |b| model.phi(b, false));
+    let dim = phi.size()[1] as usize;
+    (Vec::try_from(phi.reshape([-1])).unwrap(), dim)
 }
 
 /// Average-rank transform (ties share their mean rank).
@@ -140,11 +104,7 @@ fn dist2(m: &[f32], dim: usize, i: usize, j: usize) -> f64 {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let device = Device::cuda_if_available();
-    let spec = FeatureSpec::load(&args.weights.with_extension("spec.json"))?;
-    let raw = RawData::from_parquet(&args.input)?;
-    let t = features::build_tensors(&raw, &spec, device);
-
+    let (device, spec, raw, t) = features::load_ctx(&args.weights, &args.input)?;
     let ens = crate::infer::load_ensemble(&args.weights, &spec, device)?;
     let n_members = ens.models.len();
     println!("loaded {n_members} member(s); embedding all rows...");
@@ -166,31 +126,14 @@ pub fn run(args: &Args) -> Result<()> {
     let dc = t.cont.size()[1] as usize;
     let cont: Vec<f32> = Vec::try_from(t.cont.to_device(Device::Cpu).reshape([-1])).unwrap();
 
-    // Spatial index over a local equirectangular projection (metres).
+    // Spatial index over a local equirectangular projection (metres). Sub-metre
+    // jitter keeps the KD-tree tie-bucket from overflowing on co-located rows.
     let lat0 = (spec.lat_min + spec.lat_max) / 2.0;
-    let mx = EARTH_R_M * lat0.to_radians().cos();
-    let proj = |lat: f64, lon: f64| {
-        [
-            mx * (lon - spec.lon_min).to_radians(),
-            EARTH_R_M * (lat - lat0).to_radians(),
-        ]
-    };
-    // Deterministic sub-metre jitter: many property-years share exact coordinates
-    // (same account over time), which overflows the KD-tree's tie bucket; the
-    // jitter is far below the km-scale radius so it is irrelevant to the result.
-    let jitter = |i: usize| -> [f64; 2] {
-        let mut z = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let a = (z & 0xFFFF_FFFF) as f64 / u32::MAX as f64 - 0.5;
-        let b = ((z >> 32) & 0xFFFF_FFFF) as f64 / u32::MAX as f64 - 0.5;
-        [a, b]
-    };
+    let proj = |lat: f64, lon: f64| util::project(lat, lon, lat0, spec.lon_min);
     let mut tree = KdTree::<f64, 2>::new();
     for i in 0..raw.n {
         let mut xy = proj(raw.lat[i], raw.lon[i]);
-        let j = jitter(i);
+        let j = util::jitter(i as u64);
         xy[0] += j[0];
         xy[1] += j[1];
         tree.add(&xy, i as u64);
@@ -301,7 +244,11 @@ pub fn run(args: &Args) -> Result<()> {
         if let Some(phi1) = &phi1 {
             let topk = |m: &[f32]| -> HashSet<usize> {
                 let d: Vec<f64> = cand.iter().map(|&b| dist2(m, dim, q, b)).collect();
-                order(&d).into_iter().take(args.k).map(|ci| cand[ci]).collect()
+                order(&d)
+                    .into_iter()
+                    .take(args.k)
+                    .map(|ci| cand[ci])
+                    .collect()
             };
             let (s0, s1) = (topk(&phi0), topk(phi1));
             let inter = s0.intersection(&s1).count() as f64;
@@ -312,7 +259,10 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     if used == 0 {
-        bail!("no queries had >= k comparables within {} km", args.radius_km);
+        bail!(
+            "no queries had >= k comparables within {} km",
+            args.radius_km
+        );
     }
 
     println!(

@@ -4,13 +4,13 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod eval;
-mod export;
 mod features;
 mod infer;
 mod model;
 mod plot;
 mod preprocess;
 mod train;
+mod util;
 
 /// Edmonton residential value / comparables pipeline.
 ///
@@ -84,23 +84,9 @@ enum Command {
         /// Spatial prefilter radius in km.
         #[arg(short, long, default_value_t = 2.0)]
         radius_km: f64,
-        /// Dump query + comparables as GeoJSON (for the Mapbox overlay).
-        #[arg(short, long)]
-        geojson: Option<PathBuf>,
         /// Output format: plaintext (human) or json (machine-readable).
         #[arg(long, value_enum, default_value_t = infer::OutputFormat::Plaintext)]
         format: infer::OutputFormat,
-    },
-    /// Export a city-wide point CSV (lon,lat,g,gc,value) for the Blender scene.
-    Export {
-        #[arg(short, long, default_value = "weights.safetensors")]
-        weights: PathBuf,
-        #[arg(short, long, default_value = "data/processed.parquet")]
-        input: PathBuf,
-        #[arg(short, long, default_value = "demo/city.csv")]
-        output: PathBuf,
-        #[arg(short, long, default_value_t = 2025)]
-        year: i32,
     },
     /// Evaluate the embedding space for comparison (kNN value MAE vs baselines).
     Eval {
@@ -181,7 +167,6 @@ fn main() -> Result<()> {
             year,
             k,
             radius_km,
-            geojson,
             format,
         } => infer::run(&infer::Args {
             weights,
@@ -191,19 +176,7 @@ fn main() -> Result<()> {
             year,
             k,
             radius_km,
-            geojson,
             format,
-        })?,
-        Command::Export {
-            weights,
-            input,
-            output,
-            year,
-        } => export::run(&export::Args {
-            weights,
-            input,
-            output,
-            year,
         })?,
         Command::Eval {
             weights,

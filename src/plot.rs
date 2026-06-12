@@ -67,7 +67,6 @@ fn percentiles(v: &[f64], lo: f64, hi: f64) -> (f64, f64) {
     (at(lo), at(hi))
 }
 
-const EARTH_R_M: f64 = 6_371_000.0;
 const BG: RGBColor = RGBColor(18, 20, 28);
 const FG: RGBColor = RGBColor(210, 212, 222);
 const GRID: RGBColor = RGBColor(44, 46, 58);
@@ -104,11 +103,7 @@ fn draw_colorbar(
 
 pub fn run(args: &Args) -> Result<()> {
     std::fs::create_dir_all(&args.outdir)?;
-    let device = Device::cuda_if_available();
-    let spec = FeatureSpec::load(&args.weights.with_extension("spec.json"))?;
-    let raw = RawData::from_parquet(&args.input)?;
-    let t = features::build_tensors(&raw, &spec, device);
-
+    let (device, spec, raw, t) = features::load_ctx(&args.weights, &args.input)?;
     let ens = infer::load_ensemble(&args.weights, &spec, device)?;
     println!("loaded {} ensemble member(s); scoring...", ens.models.len());
     let g = infer::ensemble_g(&ens, &t, raw.n, device);
@@ -231,13 +226,11 @@ fn plot_spatial(
 ) -> Result<()> {
     // Local equirectangular projection -> metres, so the city isn't squished.
     let lat0 = (spec.lat_min + spec.lat_max) / 2.0;
-    let mx = EARTH_R_M * lat0.to_radians().cos();
     let pts: Vec<(f64, f64, f64)> = rows
         .iter()
         .zip(vals)
         .map(|(&i, &v)| {
-            let x = mx * (raw.lon[i] - spec.lon_min).to_radians();
-            let y = EARTH_R_M * (raw.lat[i] - lat0).to_radians();
+            let [x, y] = crate::util::project(raw.lat[i], raw.lon[i], lat0, spec.lon_min);
             (x, y, v)
         })
         .collect();
@@ -305,10 +298,7 @@ pub struct SpectrumArgs {
 /// over a sample of rows — a quick check of how high-dimensional the learned
 /// representation actually is (vs. having collapsed toward the value axis).
 pub fn spectrum(args: &SpectrumArgs) -> Result<()> {
-    let device = Device::cuda_if_available();
-    let spec = FeatureSpec::load(&args.weights.with_extension("spec.json"))?;
-    let raw = RawData::from_parquet(&args.input)?;
-    let t = features::build_tensors(&raw, &spec, device);
+    let (device, spec, raw, t) = features::load_ctx(&args.weights, &args.input)?;
     let ens = infer::load_ensemble(&args.weights, &spec, device)?;
 
     let step = (raw.n / args.sample.max(1)).max(1);

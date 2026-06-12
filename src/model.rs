@@ -10,7 +10,7 @@ use tch::{
     nn::{self, Module},
 };
 
-use crate::features::FeatureSpec;
+use crate::features::{FeatureSpec, Tensors};
 
 /// Categorical embedding dimensions.
 const ZONING_DIM: i64 = 4;
@@ -60,51 +60,25 @@ impl Tower {
     }
 
     /// Embedding φ for a batch. `train` toggles dropout.
-    pub fn phi(
-        &self,
-        cont: &Tensor,
-        fourier: &Tensor,
-        zoning: &Tensor,
-        nbhd: &Tensor,
-        h3: &Tensor,
-        train: bool,
-    ) -> Tensor {
-        let z = self.zoning.forward(zoning);
-        let n = self.nbhd.forward(nbhd);
-        let h = self.h3.forward(h3);
-        let x = Tensor::cat(&[cont, fourier, &z, &n, &h], 1);
+    pub fn phi(&self, t: &Tensors, train: bool) -> Tensor {
+        let z = self.zoning.forward(&t.zoning);
+        let n = self.nbhd.forward(&t.nbhd);
+        let h = self.h3.forward(&t.h3);
+        let x = Tensor::cat(&[&t.cont, &t.fourier, &z, &n, &h], 1);
         let x = self.l1.forward(&x).relu().dropout(DROPOUT, train);
         let x = self.l2.forward(&x).relu().dropout(DROPOUT, train);
         self.proj.forward(&x)
     }
 
     /// Scalar latent log-value `g` for a batch, shape `[B]`.
-    pub fn score(
-        &self,
-        cont: &Tensor,
-        fourier: &Tensor,
-        zoning: &Tensor,
-        nbhd: &Tensor,
-        h3: &Tensor,
-        train: bool,
-    ) -> Tensor {
-        let phi = self.phi(cont, fourier, zoning, nbhd, h3, train);
-        self.head.forward(&phi).squeeze_dim(-1)
+    pub fn score(&self, t: &Tensors, train: bool) -> Tensor {
+        self.head.forward(&self.phi(t, train)).squeeze_dim(-1)
     }
 
     /// Auxiliary trend prediction from φ, shape `[B, TREND_DIM]`. Supervised by
     /// per-property dynamics (appreciation, volatility) to shape φ's off-value
     /// directions — only used during training.
-    pub fn trend(
-        &self,
-        cont: &Tensor,
-        fourier: &Tensor,
-        zoning: &Tensor,
-        nbhd: &Tensor,
-        h3: &Tensor,
-        train: bool,
-    ) -> Tensor {
-        let phi = self.phi(cont, fourier, zoning, nbhd, h3, train);
-        self.trend.forward(&phi)
+    pub fn trend(&self, t: &Tensors, train: bool) -> Tensor {
+        self.trend.forward(&self.phi(t, train))
     }
 }

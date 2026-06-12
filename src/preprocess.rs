@@ -46,13 +46,10 @@ const H3_RES: Resolution = Resolution::Eight;
 // accurate to well under a metre and lets us use a plain Euclidean KD-tree.
 const LAT0: f64 = 53.54;
 const LON0: f64 = -113.49;
-const EARTH_R_M: f64 = 6_371_000.0;
 const MERC_ORIGIN: f64 = 20_037_508.342_789_244;
 
 fn project(lat: f64, lon: f64) -> [f64; 2] {
-    let x = EARTH_R_M * LAT0.to_radians().cos() * (lon - LON0).to_radians();
-    let y = EARTH_R_M * (lat - LAT0).to_radians();
-    [x, y]
+    crate::util::project(lat, lon, LAT0, LON0)
 }
 
 /// Inverse Web Mercator (EPSG:3857) -> WGS84 lat/lon, for the crime dataset.
@@ -82,26 +79,12 @@ struct PointIndex<P> {
     payload: Vec<P>,
 }
 
-/// Deterministic sub-metre jitter (splitmix64). Many city events are geocoded
-/// to a shared point (intersections, neighbourhood centroids); without this the
-/// KD-tree's tie bucket overflows, and exact co-location is meaningless for the
-/// 1 km density features anyway.
-fn jitter(seed: u64) -> [f64; 2] {
-    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    let a = (z & 0xFFFF_FFFF) as f64 / u32::MAX as f64 - 0.5;
-    let b = ((z >> 32) & 0xFFFF_FFFF) as f64 / u32::MAX as f64 - 0.5;
-    [a, b]
-}
-
 impl<P: Sync> PointIndex<P> {
     fn build(points: Vec<([f64; 2], P)>) -> Self {
         let mut tree = KdTree::<f64, 2>::new();
         let mut payload = Vec::with_capacity(points.len());
         for (i, (mut xy, p)) in points.into_iter().enumerate() {
-            let j = jitter(i as u64);
+            let j = crate::util::jitter(i as u64);
             xy[0] += j[0];
             xy[1] += j[1];
             tree.add(&xy, i as u64);

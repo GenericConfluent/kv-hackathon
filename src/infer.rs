@@ -28,8 +28,8 @@ use tch::{
 
 use crate::features::{self, FeatureSpec, RawData, Tensors};
 use crate::model::Tower;
+use crate::util;
 
-const EARTH_R_M: f64 = 6_371_000.0;
 const RECENCY_SCALE_YEARS: f64 = 3.0;
 
 /// Output rendering for `infer`. JSON is for pipeline consumers; plaintext is
@@ -50,8 +50,6 @@ pub struct Args {
     pub year: Option<i32>,
     pub k: usize,
     pub radius_km: f64,
-    /// Optional path to dump query + comps as GeoJSON (for the Mapbox overlay).
-    pub geojson: Option<PathBuf>,
     /// Output format: human plaintext (default) or machine-readable JSON.
     pub format: OutputFormat,
 }
@@ -120,29 +118,35 @@ pub(crate) fn discover_members(base: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Score every row to its intrinsic log-value `g`, batched on the GPU.
-pub(crate) fn score_all(model: &Tower, t: &Tensors, n: usize, device: Device) -> Vec<f64> {
+/// Apply `f` to every row in `[0, n)`, batched on the GPU; concat results on CPU.
+pub(crate) fn map_rows(
+    t: &Tensors,
+    n: usize,
+    device: Device,
+    f: impl Fn(&Tensors) -> Tensor,
+) -> Tensor {
     let bs = 16384i64;
-    let mut g = Vec::with_capacity(n);
+    let mut parts = Vec::new();
     tch::no_grad(|| {
         let mut start = 0i64;
         while start < n as i64 {
             let end = (start + bs).min(n as i64);
             let idx = Tensor::arange_start(start, end, (Kind::Int64, device));
-            let s = model.score(
-                &t.cont.index_select(0, &idx),
-                &t.fourier.index_select(0, &idx),
-                &t.zoning.index_select(0, &idx),
-                &t.nbhd.index_select(0, &idx),
-                &t.h3.index_select(0, &idx),
-                false,
-            );
-            let host: Vec<f32> = Vec::try_from(s.to_device(Device::Cpu)).unwrap();
-            g.extend(host.into_iter().map(|v| v as f64));
+            parts.push(f(&t.select(&idx)).to_device(Device::Cpu));
             start = end;
         }
     });
-    g
+    Tensor::cat(&parts, 0)
+}
+
+/// Score every row to its intrinsic log-value `g`, batched on the GPU.
+pub(crate) fn score_all(model: &Tower, t: &Tensors, n: usize, device: Device) -> Vec<f64> {
+    let g = map_rows(t, n, device, |b| model.score(b, false));
+    Vec::<f32>::try_from(g)
+        .unwrap()
+        .into_iter()
+        .map(|v| v as f64)
+        .collect()
 }
 
 /// Per-year price level relative to the earliest year (= 0).
@@ -169,16 +173,7 @@ pub(crate) fn price_level(year: &[i32], log_value: &[f64], g: &[f64]) -> HashMap
 /// φ embeddings for a set of rows, returned as a flat `[m * phi_dim]` host vec.
 pub(crate) fn embed(model: &Tower, t: &Tensors, idx: &[i64], device: Device) -> (Vec<f32>, usize) {
     let idx_t = Tensor::from_slice(idx).to_device(device);
-    let phi = tch::no_grad(|| {
-        model.phi(
-            &t.cont.index_select(0, &idx_t),
-            &t.fourier.index_select(0, &idx_t),
-            &t.zoning.index_select(0, &idx_t),
-            &t.nbhd.index_select(0, &idx_t),
-            &t.h3.index_select(0, &idx_t),
-            false,
-        )
-    });
+    let phi = tch::no_grad(|| model.phi(&t.select(&idx_t), false));
     let dim = phi.size()[1] as usize;
     let host: Vec<f32> = Vec::try_from(phi.reshape([-1]).to_device(Device::Cpu)).unwrap();
     (host, dim)
@@ -230,12 +225,8 @@ fn resolve_account(raw: &RawData, args: &Args) -> Result<String> {
 
 pub fn run(args: &Args) -> Result<()> {
     let quiet = args.format == OutputFormat::Json; // keep stdout pure JSON
-    let device = Device::cuda_if_available();
-    let spec = FeatureSpec::load(&args.weights.with_extension("spec.json"))?;
-
-    let raw = RawData::from_parquet(&args.input)?;
+    let (device, spec, raw, t) = features::load_ctx(&args.weights, &args.input)?;
     let account = resolve_account(&raw, args)?;
-    let t = features::build_tensors(&raw, &spec, device);
 
     // Load every ensemble member (each into its own VarStore).
     let ens = load_ensemble(&args.weights, &spec, device)?;
@@ -283,14 +274,8 @@ pub fn run(args: &Args) -> Result<()> {
 
     // Spatial prefilter: other accounts within radius (local equirectangular).
     let lat0 = (spec.lat_min + spec.lat_max) / 2.0;
-    let mx = EARTH_R_M * lat0.to_radians().cos();
-    let proj = |lat: f64, lon: f64| {
-        (
-            mx * (lon - spec.lon_min).to_radians(),
-            EARTH_R_M * (lat - lat0).to_radians(),
-        )
-    };
-    let (qx, qy) = proj(raw.lat[q], raw.lon[q]);
+    let proj = |lat: f64, lon: f64| util::project(lat, lon, lat0, spec.lon_min);
+    let [qx, qy] = proj(raw.lat[q], raw.lon[q]);
     let r_m = args.radius_km * 1000.0;
     let mut cand = Vec::new();
     let mut cand_dist_km = Vec::new();
@@ -298,7 +283,7 @@ pub fn run(args: &Args) -> Result<()> {
         if raw.account[i] == account {
             continue;
         }
-        let (x, y) = proj(raw.lat[i], raw.lon[i]);
+        let [x, y] = proj(raw.lat[i], raw.lon[i]);
         let d = ((x - qx).powi(2) + (y - qy).powi(2)).sqrt();
         if d <= r_m {
             cand.push(i);
@@ -391,56 +376,6 @@ pub fn run(args: &Args) -> Result<()> {
         OutputFormat::Plaintext => print_report(&raw, &g_ens, &comps, &ens_samples, &report),
         OutputFormat::Json => print_json(&raw, &g_ens, &comps, &ens_samples, &report),
     }
-
-    if let Some(path) = &args.geojson {
-        write_geojson(path, &raw, q, t_q, point.exp(), &comps, &ens_samples)?;
-        if !quiet {
-            println!("\nwrote comps GeoJSON -> {}", path.display());
-        }
-    }
-    Ok(())
-}
-
-/// Dump the query + comparables as GeoJSON points (for the Mapbox overlay).
-fn write_geojson(
-    path: &Path,
-    raw: &RawData,
-    q: usize,
-    t_q: i32,
-    estimate: f64,
-    comps: &[Comp],
-    ens_samples: &[(f64, f64)],
-) -> Result<()> {
-    use serde_json::json;
-    let mut features = vec![json!({
-        "type": "Feature",
-        "geometry": { "type": "Point", "coordinates": [raw.lon[q], raw.lat[q]] },
-        "properties": {
-            "role": "query",
-            "address": raw.address[q],
-            "neighbourhood": raw.nbhd[q],
-            "year": t_q,
-            "assessed_value": raw.log_value[q].exp().round(),
-            "estimate": estimate.round(),
-        }
-    })];
-    for (c, s) in comps.iter().zip(ens_samples) {
-        features.push(json!({
-            "type": "Feature",
-            "geometry": { "type": "Point", "coordinates": [raw.lon[c.row], raw.lat[c.row]] },
-            "properties": {
-                "role": "comp",
-                "address": raw.address[c.row],
-                "year": c.year,
-                "dist_km": (c.dist_km * 1000.0).round() / 1000.0,
-                "value": raw.log_value[c.row].exp().round(),
-                "implied": s.0.exp().round(),
-                "weight": (c.weight * 1000.0).round() / 1000.0,
-            }
-        }));
-    }
-    let fc = json!({ "type": "FeatureCollection", "features": features });
-    std::fs::write(path, serde_json::to_string_pretty(&fc)?)?;
     Ok(())
 }
 

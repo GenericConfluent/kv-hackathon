@@ -19,6 +19,7 @@ use tch::{
 
 use crate::features::{self, FeatureSpec, RawData, Tensors};
 use crate::model::Tower;
+use crate::util::Rng;
 
 /// Auxiliary objectives that shape φ beyond the primary value loss.
 #[derive(Clone, Copy)]
@@ -28,22 +29,6 @@ pub struct RegCfg {
     /// Trend head: predict per-property dynamics (appreciation, volatility) from
     /// φ, injecting gradient into its off-value directions to enrich the space.
     pub trend_weight: f64,
-}
-
-/// Minimal xorshift64 RNG — avoids a dependency for index sampling.
-struct Rng(u64);
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
 }
 
 /// Row indices grouped by assessment year (within one split / resample).
@@ -197,26 +182,12 @@ fn trend_targets(raw: &RawData, train_mask: &[bool]) -> (Tensor, Tensor) {
 
 /// Trend-head prediction for an index batch (training mode, grad on).
 fn forward_trend(model: &Tower, t: &Tensors, idx: &Tensor) -> Tensor {
-    model.trend(
-        &t.cont.index_select(0, idx),
-        &t.fourier.index_select(0, idx),
-        &t.zoning.index_select(0, idx),
-        &t.nbhd.index_select(0, idx),
-        &t.h3.index_select(0, idx),
-        true,
-    )
+    model.trend(&t.select(idx), true)
 }
 
 /// Embedding φ for an index batch (training mode, grad on).
 fn forward_phi(model: &Tower, t: &Tensors, idx: &Tensor) -> Tensor {
-    model.phi(
-        &t.cont.index_select(0, idx),
-        &t.fourier.index_select(0, idx),
-        &t.zoning.index_select(0, idx),
-        &t.nbhd.index_select(0, idx),
-        &t.h3.index_select(0, idx),
-        true,
-    )
+    model.phi(&t.select(idx), true)
 }
 
 /// Sample `bs` within-year (A, B) index pairs.
@@ -249,16 +220,7 @@ fn forward_pairs(
 ) -> (Tensor, Tensor) {
     let a = a.to_device(device);
     let b = b.to_device(device);
-    let g = |idx: &Tensor| {
-        model.score(
-            &t.cont.index_select(0, idx),
-            &t.fourier.index_select(0, idx),
-            &t.zoning.index_select(0, idx),
-            &t.nbhd.index_select(0, idx),
-            &t.h3.index_select(0, idx),
-            train,
-        )
-    };
+    let g = |idx: &Tensor| model.score(&t.select(idx), train);
     let pred = g(&a) - g(&b);
     let target = t.log_value.index_select(0, &a) - t.log_value.index_select(0, &b);
     (pred, target)
@@ -441,8 +403,23 @@ pub fn run(
         let pools = year_pools(&boot, &raw.year);
         let label = format!("m{m}");
         let vs = train_member(
-            &label, &spec, &t, &raw.year, &boot, &pools, &val_idx, &val_pools, &tc_groups,
-            &trend_tgt, &trend_mask, reg, epochs, batch_size, lr, device, seed,
+            &label,
+            &spec,
+            &t,
+            &raw.year,
+            &boot,
+            &pools,
+            &val_idx,
+            &val_pools,
+            &tc_groups,
+            &trend_tgt,
+            &trend_mask,
+            reg,
+            epochs,
+            batch_size,
+            lr,
+            device,
+            seed,
         )?;
         let path = if members > 1 {
             features::member_path(output, m)
