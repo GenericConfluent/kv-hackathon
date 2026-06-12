@@ -19,6 +19,13 @@ and ranks comparable properties to support a valuation estimate — and explains
 its reasoning." I did not build an AI agent, and I did not intend to. (Though, I guess
 that could be debated depending on which definition of AI agent is used.)
 
+My own evaluation of my project is that it is nowhere near automating
+comparables analysis. Though it provides a very quick initial comparables
+assessment. At best it can be used as a filter step to narrow down the search
+space for comparables to a manageable subset for a bulkier more powerful
+analysis engine (perhaps taking an intersection with actual sales data).
+Nevertheless it was still a fun exercise.
+
 == The project does NOT:
 
 *Scrape data.* Scouring the web for useful data and processing it into a uniform
@@ -316,23 +323,39 @@ large random set of properties I found that the resulting matrix was
 surprisingly high rank (13-26 dimensions depending on wether you go of the SVD
 or use entropy to compute the rank.)
 
-That alone is not enough, we also want a
-decorrelated representation of meaningful features.
+That alone is not enough, we also want a decorrelated representation of
+meaningful features. I asked Claude about some options to try to force a better
+representation and it introduced me to VICReg (basically adding a regularization
+term for variance, invariance, and covariance to ensure the dimensions are
+decorrelated). The invariance constraint (temporal consistency) ended up being
+useful for informing the model that between years the same property should have
+a similar representation (properties ought to be their own comparables across
+years maybe, hopefully). But it of course cause the collapse of alot of the
+representation. The other constraints ended up hurting model performance so they
+were abandoned (they did make the representation basically full-rank but not
+full of information that would be useful to a comparison).
+
+In order to encourage richer representation heads were added to the model to
+predict price trend and volatility and they helped cancel the effects of
+the invariance constraint.
 
 == Uncertainty Estimation
-
 To estimate uncertainty I just trained an ensemble to get a set of predictions
 per target. This does linearly increase inference time but uncertainty
 information is important for understanding the risk, it is a very useful metric
 for allocating furthur reasoning resources in a full agentic system which is
 iteratively pulling data and making much more involved choices.
 
-
 = Limitations and Extensions
 
 *Poor Value Estimation.* The model estimates property values not by sale prices
 which are what we want to predict, but by tax-assessed value. Some fine tuning
 on a dataset of actual sale prices would likely yield better value estimates.
+Again since I was not able to procure any actual sale price data I was not able
+to tune the model myself. But I did look at some actual sale data and the
+predictions of the model and I found that the model consistently under-estimates
+the property values (of all the predictions I ran only one ouput ended up over
+estimating the value on a low valued property).
 
 *Broaden Context.* The model could be extended to find comparables within
 different cities by simply training on city specific data. But as it is it would
@@ -340,10 +363,23 @@ not be able to find comparables between different cities because it has no
 mechanism for quantifying the similarity/difference in the environment of
 different cities.
 
+*Mediocre Similarity Space.* The similarity space is not ideal, it does seem to
+choose reasonable comparables but that is only because it seemingly likes to
+rank similarity by similar in value and similar in location (this is an
+observation I made anecdotally I have no statistics to back up this assertion).
+Still that is what one would expect from a system that primarily relies on
+context features rather than property features.
+
+A richer space could perhaps be trained if there was a comparables dataset
+available so a loss term could be added to ensure comparables are near together
+and "anti-comparables" are far apart. An LLMs baked in biases could be leveraged
+to assemble this in a cost efficientway.
+
 *Data Limitation.* Ideally the model should be able to use the data that is
-available for decision making. Flexible context analysis and missing data
-imputation with scalar fields using Google Places API to extend inference to
-additional cities and allow a variable sized information input to the model.
+available for decision making, and there was some data I did not include in the
+training set (schools, workplaces, etc). Flexible context analysis and missing
+data imputation with scalar fields using Google Places API to extend inference
+to additional cities and allow a variable sized information input to the model.
 
 *Address Resolution.* Address resolution to account number is just done
 basically by a DB lookup. A more user-friendly and sophisticated approach would be
