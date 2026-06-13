@@ -17,7 +17,7 @@
 //! plus the comp-count support — so confident agreement in a data-sparse region
 //! is not mistaken for a trustworthy estimate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -313,6 +313,10 @@ pub fn run(args: &Args) -> Result<()> {
         })
         .collect();
     scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Keep only the nearest year of each property, so the top-k are k *distinct*
+    // comparables rather than one property repeated across its assessment years.
+    let mut seen = HashSet::new();
+    scored.retain(|&(row, _, _)| seen.insert(raw.account[row].clone()));
     scored.truncate(args.k);
 
     // Shared comp weights (embedding similarity x recency).

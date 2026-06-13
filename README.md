@@ -1,9 +1,88 @@
+# Sam?
+No Sam.
+
 # Setup
+The project uses [PyTorch](https://pytorch.org/) 2.11.0, ensure your system install matches or download the 
+libraries and override `LIBTORCH`/`LD_LIBRARY_PATH` as needed.
 ```bash
 wget https://download.pytorch.org/libtorch/cu129/libtorch-shared-with-deps-2.11.0%2Bcu129.zip
+unzip libtorch-*.zip          # -> ./libtorch
+# Or use the ./run.sh wrapper
+export LIBTORCH="$PWD/libtorch"
+export LD_LIBRARY_PATH="$LIBTORCH/lib:$LD_LIBRARY_PATH"
 ```
 
-# Initial Thoughts
+# Pipeline
+
+Each ML stage is a CLI subcommand. Use `./run.sh`, which sets `LIBTORCH` and
+force-loads the CUDA backend (tch otherwise drops it and falls back to CPU):
+
+```bash
+./run.sh preprocess              # raw city CSVs -> data/processed.parquet
+./run.sh stats                   # summarise the processed parquet
+./run.sh train --epochs 30                  # single tower -> weights.safetensors + .spec.json
+./run.sh train --members 5 --epochs 25      # deep ensemble -> weights.{0..4}.safetensors
+./run.sh infer <ACCOUNT>                     # value a property from its comparables
+./run.sh plot                                # diagnostics -> plots/*.png
+```
+
+`preprocess` keeps detached / low-density residential (lot > 0, years
+2012–2025) and attaches engineered "context" features per property-year: park
+proximity/area, crime + violent-crime density, bylaw-complaint density, and a
+trailing-3-year building-permit count/value (development signal) within 1 km.
+Spatial queries use a local equirectangular projection + KD-tree; the region
+embedding cell is H3 res 8. Output: ~2.44M rows.
+
+Zoning spans Edmonton's 2024 bylaw overhaul: pre-2024 codes (RF1/RSL/RPL) plus
+post-2024 successors (RS ≈ old RF1, RSF/RSM smaller-lot). The cohort widens
+slightly at 2024, which shows up as a composition kink in the recovered price
+level at 2024 (not real market movement) — for a clean cross-time index restrict
+to a fixed sub-cohort (e.g. RS + RF1). The data has no 2026 (latest is 2025).
+
+`train` fits the Siamese tower: a shared encoder (structural MLP + zoning/
+neighbourhood/H3 embeddings + Fourier-encoded coords + context features) maps a
+property to a 64-d embedding φ, and a linear head projects φ to a scalar latent
+log-value `g`. Training regresses `g(A) - g(B)` against `log_value[A] -
+log_value[B]` on pairs drawn from the **same assessment year** (so the price
+level cancels and `g` is inflation-free). 90/10 train/val split keyed on account
+hash. ~0.14 val log-ratio RMSE (~15% multiplicative error) — context-only, no
+interior features. Weights save to safetensors; the fitted `FeatureSpec`
+(normalization stats + vocabularies) saves alongside as `.spec.json` so
+inference reproduces the transform exactly.
+
+`infer` scores every property to its intrinsic log-value `g` and recovers the
+per-year price level as the residual `level(t) = mean(log_value - g)` (the model
+has no year input, so `g` is inflation-free and the level is what's left). To
+value a query property it pulls spatial neighbours (haversine radius), ranks
+them by distance in the embedding space φ, and aggregates an implied value from
+each comp via `log v ≈ log v_B + (g_q - g_B) + (level(t_q) - level(t_B))` —
+i.e. the comp's known value shifted by the intrinsic log-ratio and corrected for
+inflation between years. Comps are weighted by embedding similarity and recency.
+
+With a deep ensemble (`train --members K`) inference auto-discovers the members
+and reports two distinct uncertainties: **comp spread** (disagreement among the
+comparables) and **member spread** (epistemic — disagreement between ensemble
+members), alongside the **support** count (comps within radius). The members are
+diversified by weight-init seed and bagging (bootstrap-resampled training rows).
+`g` is averaged across members (it's identified up to one global additive
+constant per member, which cancels in every difference used for valuation).
+
+`plot` renders diagnostics to `plots/` with `plotters`: the recovered price-level
+index, a spatial map of intrinsic value `g`, a centred residual map (where the
+context-only model is spatially biased), and a 2-D PCA of the embedding φ
+coloured by `g`.
+
+```
+./run.sh infer 1477850                          # by account number
+./run.sh infer --address "10821 150 STREET NW"  # by address (resolved to an account)
+./run.sh infer 1477850 --year 2019 --k 15 --radius-km 1.5
+```
+
+Address matching is case- and whitespace-insensitive (`House Number` +
+`Street Name`, normalized). It resolves to an account; everything downstream is
+account-based.
+
+# Mess of my initial thoughts 
 
 The fundamental assumption underlying the comparables approach is that
 properties with similar characteristics should be priced similarly.
@@ -47,5 +126,3 @@ to concept shift are the tangible ones, in my case I may have a location concept
 that will be my biggest issue.
 
 I don't expect I'll have more than 20 features.
- 
-

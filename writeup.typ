@@ -1,10 +1,10 @@
-#set page(margin: 2.4cm, numbering: "1")
-#set text(font: "New Computer Modern", size: 10.5pt)
+#set page(margin: 2.4cm, numbering: "1", fill: rgb("#12141c"))
+#set text(font: "New Computer Modern", size: 10.5pt, fill: rgb("#d2d4de"))
 #set par(justify: true, leading: 0.62em)
 #set heading(numbering: "1.")
 #show heading.where(level: 1): set block(above: 1.4em, below: 0.8em)
-#show link: set text(fill: rgb("#1a5fb4"))
-#show link: underline.with(stroke: 0.5pt + rgb("#1a5fb4"), offset: 2pt)
+#show link: set text(fill: rgb("#6f9eff"))
+#show link: underline.with(stroke: 0.5pt + rgb("#6f9eff"), offset: 2pt)
 
 #align(center)[
   #text(17pt, weight: "bold")[Residential Property Valuation & Comparables]
@@ -328,6 +328,15 @@ $
   log v_A - log v_B = g(A) - g(B) + (epsilon_A - epsilon_B)
 $
 
+#figure(
+  image("plots/price_level.svg", width: 80%),
+  caption: [The recovered market level $ell(t)$ --- the mean of $log v - g$ within each year,
+    indexed to the earliest year. The model is given no year input, yet reading off this residual
+    reproduces a sensible Edmonton assessment trajectory, including the 2021 dip and the post-2024
+    jump across the zoning-bylaw cohort break (vertical line). This is the term that cancels in
+    same-year pairs and is added back as an inflation correction when comping across years.],
+)
+
 == Similarity Estimation
 
 We use the last hidden layer states $phi$ to compare the similarity between
@@ -350,6 +359,14 @@ surprisingly high rank: of the 64 dimensions, the participation ratio
 $(sum sigma_i^2)^2 \/ sum sigma_i^4 approx 13$ and the entropy-effective rank
 $exp(H(sigma^2)) approx 28$ (it takes 32 principal components to capture 90% of
 the variance).
+
+#figure(
+  image("plots/phi_pca.svg", width: 82%),
+  caption: [First two principal components of $phi$ over a random property sample, coloured by
+    intrinsic log-value $g$. Value varies smoothly along the cloud --- so $g$ is one low-frequency
+    direction of $phi$ --- but most of the spread is orthogonal to it. That off-value structure is
+    exactly what lets $phi$ act as a comparison space rather than a one-dimensional value axis.],
+)
 
 That alone is not enough, we also want a decorrelated representation of
 meaningful features. I asked Claude about some options to try to force a better
@@ -447,6 +464,20 @@ closer simply because it indexes on them directly. Finally, two independently
 trained members agree on about 45% of their top-10 sets (mean Jaccard 0.45), so
 the ranking is reproducible well above chance but still carries a per-seed
 component --- one reason the ensemble matters.
+
+#figure(
+  grid(
+    columns: (1fr, 1fr),
+    column-gutter: 6pt,
+    image("plots/value_map_2025.svg", width: 100%),
+    image("plots/residual_map_2025.svg", width: 100%),
+  ),
+  caption: [Spatial sanity check for 2025. *Left*: intrinsic log-value $g$ per property --- smooth,
+    neighbourhood-coherent gradients, as a sensible value surface should have. *Right*: the leftover
+    residual $log v - g - ell(t)$, which is small (faint) and spatially unstructured --- the
+    intrinsic term plus the per-year level together absorb essentially all of the systematic signal,
+    leaving only noise.],
+)
 
 = Limitations and Extensions
 

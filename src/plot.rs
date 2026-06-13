@@ -1,9 +1,12 @@
 //! Plotting stage: renders diagnostics with `plotters`.
 //!
-//!   * price_level.png      — recovered per-year price index (inflation)
-//!   * value_map_<y>.png    — intrinsic log-value g across the city (one year)
-//!   * residual_map_<y>.png — log_value - g - level(t): where the model misses
-//!   * phi_pca.png          — 2-D PCA of the embedding φ, coloured by g
+//!   * price_level.svg      — recovered per-year price index (inflation)
+//!   * value_map_<y>.svg    — intrinsic log-value g across the city (one year)
+//!   * residual_map_<y>.svg — log_value - g - level(t): where the model misses
+//!   * phi_pca.svg          — 2-D PCA of the embedding φ, coloured by g
+//!
+//! Output is vector SVG (crisp text/axes); the dense scatter layers are
+//! subsampled before drawing so the files stay light enough to embed.
 //!
 //! All scoring reuses the inference helpers so the numbers match `infer`.
 
@@ -71,9 +74,13 @@ const BG: RGBColor = RGBColor(18, 20, 28);
 const FG: RGBColor = RGBColor(210, 212, 222);
 const GRID: RGBColor = RGBColor(44, 46, 58);
 
+/// Cap on points drawn into a scatter SVG (maps + φ PCA), so the vector files
+/// stay small enough to embed. Subsampled with a uniform step.
+const MAP_MAX_POINTS: usize = 35_000;
+
 /// Draw a vertical colourbar (with min/mid/max labels) into its own area.
 fn draw_colorbar(
-    area: &DrawingArea<BitMapBackend, plotters::coord::Shift>,
+    area: &DrawingArea<SVGBackend<'_>, plotters::coord::Shift>,
     vlo: f64,
     vhi: f64,
     cmap: &impl Fn(f64) -> RGBColor,
@@ -93,10 +100,10 @@ fn draw_colorbar(
         area.draw(&Rectangle::new([(x0, py), (x1, py + 1)], c.filled()))?;
     }
     area.draw(&Rectangle::new([(x0, top), (x1, bot)], FG.stroke_width(1)))?;
-    let style = ("sans-serif", 14).into_font().color(&FG);
+    let style = ("sans-serif", 24).into_font().color(&FG);
     for (frac, py) in [(1.0, top), (0.5, (top + bot) / 2), (0.0, bot - 1)] {
         let v = vlo + frac * (vhi - vlo);
-        area.draw_text(&format!("{v:+.2}"), &style, (x1 + 6, py - 7))?;
+        area.draw_text(&format!("{v:+.2}"), &style, (x1 + 8, py - 14))?;
     }
     Ok(())
 }
@@ -109,7 +116,7 @@ pub fn run(args: &Args) -> Result<()> {
     let g = infer::ensemble_g(&ens, &t, raw.n, device);
     let level = infer::price_level(&raw.year, &raw.log_value, &g);
 
-    plot_price_level(&level, &args.outdir.join("price_level.png"))?;
+    plot_price_level(&level, &args.outdir.join("price_level.svg"))?;
 
     // Spatial maps for the chosen year.
     let rows: Vec<usize> = (0..raw.n).filter(|&i| raw.year[i] == args.year).collect();
@@ -134,7 +141,7 @@ pub fn run(args: &Args) -> Result<()> {
         jet,
         false,
         &format!("Intrinsic value  g  ({})", args.year),
-        &args.outdir.join(format!("value_map_{}.png", args.year)),
+        &args.outdir.join(format!("value_map_{}.svg", args.year)),
     )?;
     plot_spatial(
         &raw,
@@ -144,7 +151,7 @@ pub fn run(args: &Args) -> Result<()> {
         diverging,
         true,
         &format!("Residual  log(value) - g - level  ({})", args.year),
-        &args.outdir.join(format!("residual_map_{}.png", args.year)),
+        &args.outdir.join(format!("residual_map_{}.svg", args.year)),
     )?;
 
     plot_phi_pca(&raw, &spec, &ens, &t, &g, args, device)?;
@@ -160,32 +167,34 @@ fn plot_price_level(level: &std::collections::HashMap<i32, f64>, path: &Path) ->
     let ymax = pts.iter().map(|p| p.1).fold(1.0, f64::max) * 1.03;
     let accent = RGBColor(255, 99, 71);
 
-    let root = BitMapBackend::new(path, (960, 560)).into_drawing_area();
+    let root = SVGBackend::new(path, (960, 600)).into_drawing_area();
     root.fill(&BG)?;
-    let (header, body) = root.split_vertically(46);
+    let (header, body) = root.split_vertically(78);
     header.draw_text(
         "Recovered price level (relative to first year)",
-        &("sans-serif", 26).into_font().color(&FG),
-        (18, 12),
+        &("sans-serif", 36).into_font().color(&FG),
+        (18, 8),
     )?;
     if years.contains(&2024) {
         header.draw_text(
             "(vertical line: 2024 zoning/cohort break)",
-            &("sans-serif", 14).into_font().color(&FG.mix(0.7)),
-            (460, 16),
+            &("sans-serif", 22).into_font().color(&FG.mix(0.7)),
+            (20, 50),
         )?;
     }
     let mut chart = ChartBuilder::on(&body)
         .margin(15)
-        .x_label_area_size(45)
-        .y_label_area_size(62)
+        .x_label_area_size(62)
+        .y_label_area_size(92)
         .build_cartesian_2d(years[0]..*years.last().unwrap(), 0.95..ymax)?;
     chart
         .configure_mesh()
         .light_line_style(GRID)
         .bold_line_style(GRID.mix(0.0))
         .axis_style(GRID)
-        .label_style(("sans-serif", 14).into_font().color(&FG))
+        .x_labels(8)
+        .label_style(("sans-serif", 26).into_font().color(&FG))
+        .axis_desc_style(("sans-serif", 30).into_font().color(&FG))
         .x_desc("assessment year")
         .y_desc("level (x)")
         .draw()?;
@@ -226,7 +235,7 @@ fn plot_spatial(
 ) -> Result<()> {
     // Local equirectangular projection -> metres, so the city isn't squished.
     let lat0 = (spec.lat_min + spec.lat_max) / 2.0;
-    let pts: Vec<(f64, f64, f64)> = rows
+    let mut pts: Vec<(f64, f64, f64)> = rows
         .iter()
         .zip(vals)
         .map(|(&i, &v)| {
@@ -234,6 +243,12 @@ fn plot_spatial(
             (x, y, v)
         })
         .collect();
+    // Subsample for the vector backend: one year is ~150k points, which makes a
+    // multi-MB SVG. A uniform step keeps the spatial pattern while staying light.
+    if pts.len() > MAP_MAX_POINTS {
+        let step = pts.len().div_ceil(MAP_MAX_POINTS);
+        pts = pts.into_iter().step_by(step).collect();
+    }
 
     let (xlo, xhi) = percentiles(&pts.iter().map(|p| p.0).collect::<Vec<_>>(), 0.001, 0.999);
     let (ylo, yhi) = percentiles(&pts.iter().map(|p| p.1).collect::<Vec<_>>(), 0.001, 0.999);
@@ -257,25 +272,28 @@ fn plot_spatial(
     let map_w = ((xhi - xlo) / (yhi - ylo) * map_h as f64)
         .round()
         .clamp(360.0, 1500.0) as u32;
-    let (cbar_w, header_h) = (150u32, 52i32);
+    let (cbar_w, header_h) = (210u32, 84i32);
     let root =
-        BitMapBackend::new(path, (map_w + cbar_w, map_h + header_h as u32)).into_drawing_area();
+        SVGBackend::new(path, (map_w + cbar_w, map_h + header_h as u32)).into_drawing_area();
     root.fill(&BG)?;
     let (header, body) = root.split_vertically(header_h);
-    header.draw_text(title, &("sans-serif", 26).into_font().color(&FG), (18, 14))?;
+    header.draw_text(title, &("sans-serif", 52).into_font().color(&FG), (18, 16))?;
     let (map_area, cbar_area) = body.split_horizontally(map_w);
 
     let mut chart = ChartBuilder::on(&map_area)
         .margin(10)
-        .x_label_area_size(34)
-        .y_label_area_size(50)
+        .x_label_area_size(66)
+        .y_label_area_size(128)
         .build_cartesian_2d(xlo..xhi, ylo..yhi)?;
     chart
         .configure_mesh()
         .light_line_style(GRID)
         .bold_line_style(GRID.mix(0.0))
         .axis_style(GRID)
-        .label_style(("sans-serif", 13).into_font().color(&FG))
+        .x_labels(6)
+        .y_labels(6)
+        .label_style(("sans-serif", 28).into_font().color(&FG))
+        .axis_desc_style(("sans-serif", 32).into_font().color(&FG))
         .x_desc("easting (m)")
         .y_desc("northing (m)")
         .draw()?;
@@ -408,33 +426,38 @@ fn plot_phi_pca(
     let (xlo, xhi) = percentiles(&xs, 0.005, 0.995);
     let (ylo, yhi) = percentiles(&ys, 0.005, 0.995);
 
-    let path = args.outdir.join("phi_pca.png");
-    let (map_w, map_h, cbar_w, header_h) = (1000u32, 900u32, 150u32, 52i32);
+    let path = args.outdir.join("phi_pca.svg");
+    let (map_w, map_h, cbar_w, header_h) = (1000u32, 900u32, 210u32, 84i32);
     let root =
-        BitMapBackend::new(&path, (map_w + cbar_w, map_h + header_h as u32)).into_drawing_area();
+        SVGBackend::new(&path, (map_w + cbar_w, map_h + header_h as u32)).into_drawing_area();
     root.fill(&BG)?;
     let (header, body) = root.split_vertically(header_h);
     header.draw_text(
         "Embedding φ (PCA), coloured by intrinsic value g",
-        &("sans-serif", 26).into_font().color(&FG),
-        (18, 14),
+        &("sans-serif", 52).into_font().color(&FG),
+        (18, 16),
     )?;
     let (map_area, cbar_area) = body.split_horizontally(map_w);
     let mut chart = ChartBuilder::on(&map_area)
         .margin(10)
-        .x_label_area_size(34)
-        .y_label_area_size(50)
+        .x_label_area_size(66)
+        .y_label_area_size(92)
         .build_cartesian_2d(xlo..xhi, ylo..yhi)?;
     chart
         .configure_mesh()
         .light_line_style(GRID)
         .bold_line_style(GRID.mix(0.0))
         .axis_style(GRID)
-        .label_style(("sans-serif", 13).into_font().color(&FG))
+        .x_labels(6)
+        .y_labels(6)
+        .label_style(("sans-serif", 28).into_font().color(&FG))
+        .axis_desc_style(("sans-serif", 32).into_font().color(&FG))
         .x_desc("PC1")
         .y_desc("PC2")
         .draw()?;
-    chart.draw_series((0..m).map(|i| {
+    // Subsample for the vector backend (one circle per point in the SVG).
+    let step = (m / MAP_MAX_POINTS).max(1);
+    chart.draw_series((0..m).step_by(step).map(|i| {
         let c = jet(((gv[i] - glo) / (ghi - glo).max(1e-9)).clamp(0.0, 1.0));
         Circle::new((xs[i], ys[i]), 1, c.filled())
     }))?;
