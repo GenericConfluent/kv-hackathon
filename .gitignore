@@ -8,3 +8,6 @@
 /demo/comps.geojson
 *.parquet
 
+# Too large for GitHub (1.1 GB) — download separately, see README "Data".
+/data/Property_Assessment_Data_(Historical)_20260609.csv
+

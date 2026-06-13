@@ -12,6 +12,17 @@ export LIBTORCH="$PWD/libtorch"
 export LD_LIBRARY_PATH="$LIBTORCH/lib:$LD_LIBRARY_PATH"
 ```
 
+# Data
+
+The smaller raw city CSVs in `data/` are versioned here via [Git LFS](https://git-lfs.github.com/)
+(run `git lfs install` once, then a normal `git clone`/`git pull` fetches them).
+
+The historical property assessment dataset is too large for GitHub (~1.1 GB), so
+it is **not** in the repo. Download it and place it at
+`data/Property_Assessment_Data_(Historical)_20260609.csv`:
+
+  https://data.edmonton.ca/City-Administration/Property-Assessment-Data-Historical-/qi6a-xuwt/about_data
+
 # Pipeline
 
 Each ML stage is a CLI subcommand. Use `./run.sh`, which sets `LIBTORCH` and
